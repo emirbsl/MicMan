@@ -412,6 +412,8 @@ final class WaveformScrubberView: NSControl {
         let gap: CGFloat = 2.0
         let step = barW + gap
         let slotCount = max(12, Int(floor((usableW + gap) / step)))
+        let totalSpan = CGFloat(slotCount) * barW + CGFloat(slotCount - 1) * gap
+        let x0 = pad + max(0, (usableW - totalSpan) / 2)
         let maxBarH = max(10, bounds.height - 8)
         let minBarH: CGFloat = 4
         let midY = bounds.midY
@@ -420,7 +422,7 @@ final class WaveformScrubberView: NSControl {
             let visibleCount = min(slotCount, liveLevels.count)
             let startOffset = slotCount - visibleCount
             for slot in 0..<slotCount {
-                let x = pad + CGFloat(slot) * step
+                let x = x0 + CGFloat(slot) * step
                 let amplitude: CGFloat
                 let color: NSColor
                 if slot < startOffset {
@@ -443,17 +445,22 @@ final class WaveformScrubberView: NSControl {
         }
 
         let ratio: CGFloat = duration > 0 ? CGFloat(max(0, min(1, currentTime / duration))) : 0
-        let playheadX = pad + usableW * ratio
+        let playheadX = x0 + totalSpan * ratio
 
         for slot in 0..<slotCount {
-            let x = pad + CGFloat(slot) * step
+            let x = x0 + CGFloat(slot) * step
             let barCenterX = x + barW / 2
             let amplitude: CGFloat
             if peaks.isEmpty {
                 amplitude = 0.14
             } else {
-                let idx = min(peaks.count - 1, (slot * peaks.count) / slotCount)
-                amplitude = CGFloat(max(0.06, min(1.0, peaks[idx])))
+                let start = (slot * peaks.count) / slotCount
+                let end = max(start + 1, ((slot + 1) * peaks.count) / slotCount)
+                var bucketPeak: Float = 0
+                for j in start..<min(peaks.count, end) where peaks[j] > bucketPeak {
+                    bucketPeak = peaks[j]
+                }
+                amplitude = CGFloat(max(0.06, min(1.0, bucketPeak)))
             }
 
             let h = max(minBarH, maxBarH * amplitude)
@@ -779,4 +786,250 @@ final class SyncedTextView: NSTextView {
             onSeekClick?(charIdx)
         }
     }
+}
+
+/// Flipped container so vertical stacks inside NSScrollView anchor cleanly at the top.
+final class FlippedStackContainer: NSView {
+    override var isFlipped: Bool { true }
+}
+
+/// Compact static waveform preview drawn inside each sidebar recording card.
+final class MiniWaveformView: NSView {
+    var peaks: [Float] = [] { didSet { needsDisplay = true } }
+    var isSelected: Bool = false { didSet { needsDisplay = true } }
+    var isHovered: Bool = false { didSet { needsDisplay = true } }
+
+    override var intrinsicContentSize: NSSize { NSSize(width: NSView.noIntrinsicMetric, height: 20) }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let usableW = max(12, bounds.width)
+        let barW: CGFloat = 1.8
+        let gap: CGFloat = 1.6
+        let step = barW + gap
+        let slotCount = max(14, Int(floor((usableW + gap) / step)))
+        let totalSpan = CGFloat(slotCount) * barW + CGFloat(slotCount - 1) * gap
+        let x0 = max(0, (usableW - totalSpan) / 2)
+        let maxBarH = max(6, bounds.height - 2)
+        let minBarH: CGFloat = 2.5
+        let midY = bounds.midY
+
+        for slot in 0..<slotCount {
+            let x = x0 + CGFloat(slot) * step
+            let amp: CGFloat
+            if peaks.isEmpty {
+                amp = 0.18
+            } else {
+                let start = (slot * peaks.count) / slotCount
+                let end = max(start + 1, ((slot + 1) * peaks.count) / slotCount)
+                var bucketPeak: Float = 0
+                for j in start..<min(peaks.count, end) where peaks[j] > bucketPeak {
+                    bucketPeak = peaks[j]
+                }
+                amp = CGFloat(max(0.08, min(1.0, bucketPeak)))
+            }
+            let h = max(minBarH, maxBarH * amp)
+            let rect = NSRect(x: x, y: midY - h / 2, width: barW, height: h)
+
+            let color: NSColor
+            if peaks.isEmpty {
+                color = Theme.waveformUnplayed.withAlphaComponent(0.55)
+            } else if isSelected {
+                color = (amp > 0.72) ? Theme.activeWordText : Theme.accentOrange
+            } else if isHovered {
+                color = Theme.waveformHover
+            } else {
+                color = Theme.waveformUnplayed
+            }
+            color.setFill()
+            NSBezierPath(roundedRect: rect, xRadius: barW / 2, yRadius: barW / 2).fill()
+        }
+    }
+}
+
+/// Sidebar recording item card: title on top, mini waveform in the middle, date/words + duration at the bottom.
+final class RecordingCardView: NSView {
+    let itemID: UUID
+    var isSelected: Bool = false { didSet { updateAppearance() } }
+
+    var onSelect: ((UUID) -> Void)?
+    var onRename: ((UUID) -> Void)?
+    var onRevealInFinder: ((UUID) -> Void)?
+    var onDelete: ((UUID) -> Void)?
+
+    private let accentStrip = NSView()
+    private let titleLabel = NSTextField(labelWithString: "")
+    private let originIcon = NSImageView()
+    private let miniWaveform = MiniWaveformView()
+    private let metaLabel = NSTextField(labelWithString: "")
+    private let durationLabel = NSTextField(labelWithString: "")
+
+    private var isHovered = false
+    private var tracking: NSTrackingArea?
+
+    init(item: RecordingItem, isSelected: Bool, dateText: String, durationText: String) {
+        self.itemID = item.id
+        self.isSelected = isSelected
+        super.init(frame: .zero)
+
+        translatesAutoresizingMaskIntoConstraints = false
+        wantsLayer = true
+        layer?.cornerRadius = 11
+        layer?.borderWidth = 1
+        layer?.masksToBounds = true
+
+        accentStrip.wantsLayer = true
+        accentStrip.layer?.cornerRadius = 1.5
+        accentStrip.layer?.backgroundColor = Theme.accentOrange.cgColor
+        accentStrip.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(accentStrip)
+
+        titleLabel.stringValue = item.title
+        titleLabel.font = NSFont.systemFont(ofSize: 12.5, weight: .semibold)
+        titleLabel.textColor = Theme.textPrimary
+        titleLabel.lineBreakMode = .byTruncatingTail
+        titleLabel.maximumNumberOfLines = 1
+        titleLabel.translatesAutoresizingMaskIntoConstraints = false
+        titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        addSubview(titleLabel)
+
+        let iconCfg = NSImage.SymbolConfiguration(pointSize: 10.5, weight: .semibold)
+        originIcon.image = NSImage(systemSymbolName: item.origin.symbolName, accessibilityDescription: nil)?
+            .withSymbolConfiguration(iconCfg)
+        originIcon.contentTintColor = Theme.textSecondary
+        originIcon.translatesAutoresizingMaskIntoConstraints = false
+        originIcon.setContentHuggingPriority(.required, for: .horizontal)
+        addSubview(originIcon)
+
+        miniWaveform.peaks = item.miniPeaks
+        miniWaveform.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(miniWaveform)
+
+        let wordText = item.wordCount > 0 ? " • \(item.wordCount) klm" : ""
+        metaLabel.stringValue = dateText + wordText
+        metaLabel.font = NSFont.systemFont(ofSize: 10.5, weight: .regular)
+        metaLabel.textColor = Theme.textMuted
+        metaLabel.lineBreakMode = .byTruncatingTail
+        metaLabel.translatesAutoresizingMaskIntoConstraints = false
+        metaLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        addSubview(metaLabel)
+
+        durationLabel.stringValue = durationText
+        durationLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .semibold)
+        durationLabel.alignment = .right
+        durationLabel.translatesAutoresizingMaskIntoConstraints = false
+        durationLabel.setContentHuggingPriority(.required, for: .horizontal)
+        durationLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+        addSubview(durationLabel)
+
+        NSLayoutConstraint.activate([
+            heightAnchor.constraint(equalToConstant: 78),
+
+            accentStrip.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 4),
+            accentStrip.topAnchor.constraint(equalTo: topAnchor, constant: 9),
+            accentStrip.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -9),
+            accentStrip.widthAnchor.constraint(equalToConstant: 3),
+
+            titleLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 13),
+            titleLabel.topAnchor.constraint(equalTo: topAnchor, constant: 9),
+            titleLabel.trailingAnchor.constraint(lessThanOrEqualTo: originIcon.leadingAnchor, constant: -6),
+
+            originIcon.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -11),
+            originIcon.centerYAnchor.constraint(equalTo: titleLabel.centerYAnchor),
+            originIcon.widthAnchor.constraint(equalToConstant: 13),
+            originIcon.heightAnchor.constraint(equalToConstant: 13),
+
+            miniWaveform.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 13),
+            miniWaveform.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -11),
+            miniWaveform.topAnchor.constraint(equalTo: titleLabel.bottomAnchor, constant: 6),
+            miniWaveform.heightAnchor.constraint(equalToConstant: 20),
+
+            metaLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 13),
+            metaLabel.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -8),
+            metaLabel.trailingAnchor.constraint(lessThanOrEqualTo: durationLabel.leadingAnchor, constant: -8),
+
+            durationLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -11),
+            durationLabel.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -8)
+        ])
+
+        updateAppearance()
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    func updateContent(item: RecordingItem, dateText: String, durationText: String) {
+        titleLabel.stringValue = item.title
+        miniWaveform.peaks = item.miniPeaks
+        let wordText = item.wordCount > 0 ? " • \(item.wordCount) klm" : ""
+        metaLabel.stringValue = dateText + wordText
+        durationLabel.stringValue = durationText
+    }
+
+    private func updateAppearance() {
+        accentStrip.isHidden = !isSelected
+        miniWaveform.isSelected = isSelected
+        miniWaveform.isHovered = isHovered
+        durationLabel.textColor = isSelected ? Theme.activeWordText : Theme.textSecondary
+        originIcon.contentTintColor = isSelected ? Theme.accentOrange : Theme.textSecondary
+
+        if isSelected {
+            layer?.backgroundColor = NSColor(srgbRed: 0.086, green: 0.153, blue: 0.259, alpha: 1).cgColor
+            layer?.borderColor = Theme.borderFocus.cgColor
+        } else if isHovered {
+            layer?.backgroundColor = Theme.bgSurfaceElevated.cgColor
+            layer?.borderColor = Theme.borderControl.cgColor
+        } else {
+            layer?.backgroundColor = Theme.bgHeader.cgColor
+            layer?.borderColor = Theme.borderSubtle.cgColor
+        }
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let tracking { removeTrackingArea(tracking) }
+        let area = NSTrackingArea(rect: bounds, options: [.mouseEnteredAndExited, .activeInKeyWindow], owner: self, userInfo: nil)
+        addTrackingArea(area)
+        tracking = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        isHovered = true
+        updateAppearance()
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        isHovered = false
+        updateAppearance()
+    }
+
+    override func resetCursorRects() {
+        addCursorRect(bounds, cursor: .pointingHand)
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        if event.type == .leftMouseDown {
+            onSelect?(itemID)
+        }
+    }
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        let menu = NSMenu()
+        let renameItem = NSMenuItem(title: "Yeniden Adlandır…", action: #selector(triggerRename), keyEquivalent: "")
+        renameItem.target = self
+        menu.addItem(renameItem)
+
+        let finderItem = NSMenuItem(title: "Finder’da Göster", action: #selector(triggerReveal), keyEquivalent: "")
+        finderItem.target = self
+        menu.addItem(finderItem)
+
+        menu.addItem(NSMenuItem.separator())
+
+        let deleteItem = NSMenuItem(title: "Kaydı Sil", action: #selector(triggerDelete), keyEquivalent: "")
+        deleteItem.target = self
+        menu.addItem(deleteItem)
+        return menu
+    }
+
+    @objc private func triggerRename() { onRename?(itemID) }
+    @objc private func triggerReveal() { onRevealInFinder?(itemID) }
+    @objc private func triggerDelete() { onDelete?(itemID) }
 }

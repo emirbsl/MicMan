@@ -6,13 +6,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
     var window: NSWindow!
     private var dropRoot: DropTargetView!
 
+    // Containers & Responsive Layout Constraints
+    private var bodyContainer: NSView!
+    private var leftContainer: NSView!
+    private var leftToSidebarConstraint: NSLayoutConstraint!
+    private var leftToEdgeConstraint: NSLayoutConstraint!
+
     // Header Controls
     private var sourcePickerButton: PillButton!
     private var recordButton: PillButton!
     private var chooseButton: PillButton!
     private var primaryActionButton: PillButton!
+    private var sidebarToggleButton: PillButton!
 
-    // Top Audio Player Card
+    // Left Column: Top Audio Player Card
     private var playerCard: SurfaceCardView!
     private var emptyPlayerLabel: NSTextField!
     private var loadedPlayerStack: NSStackView!
@@ -29,7 +36,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
     private var timeLabel: NSTextField!
     private var rateButton: PillButton!
 
-    // Transcript Card Toolbar & Editor
+    // Left Column: Transcript Card Toolbar & Editor
     private var editorCard: SurfaceCardView!
     private var editToggleButton: PillButton!
     private var resumeFollowButton: PillButton!
@@ -44,7 +51,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
     private var copyButton: PillButton!
     private var saveButton: PillButton!
 
-    // State
+    // Right Column: Recording Library Sidebar
+    private var sidebarCard: SurfaceCardView!
+    private var sidebarCountLabel: NSTextField!
+    private var openLibraryButton: PillButton!
+    private var sidebarScrollView: NSScrollView!
+    private var sidebarDocView: FlippedStackContainer!
+    private var sidebarStack: NSStackView!
+    private var sidebarEmptyLabel: NSTextField!
+    private var cardViewsByID: [UUID: RecordingCardView] = [:]
+    private var isSidebarVisible = true
+
+    // Library & Session State
+    private let library = LibraryStore()
+    private var items: [RecordingItem] = []
+    private var selectedItemID: UUID?
     private var source: URL?
     private var micTrackURL: URL?
     private var sysTrackURL: URL?
@@ -76,6 +97,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
     private var recordingClockTimer: Timer?
     private var latestMicMeter: Float = 0
     private var latestSysMeter: Float = 0
+    private var lastMicActiveAt: Date = .distantPast
+    private var lastSysActiveAt: Date = .distantPast
 
     // Audio Player & Waveform State
     private var player: AVPlayer?
@@ -94,12 +117,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
     private var lastHighlightedSegmentIdx: Int?
     private var lastHighlightedWordIdx: Int?
 
-    // Persistence
-    private let appSupportRoot = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-    private var supportDir: URL { appSupportRoot.appendingPathComponent("MicMan", isDirectory: true) }
-    private var legacySupportDir: URL { appSupportRoot.appendingPathComponent("TurkceDesifre", isDirectory: true) }
-    private var draftTextURL: URL { supportDir.appendingPathComponent("son-metin.txt") }
-    private var sessionJSONURL: URL { supportDir.appendingPathComponent("son-oturum.json") }
+    // MARK: - App Lifecycle
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.appearance = NSAppearance(named: .darkAqua)
@@ -107,14 +125,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         setupWindow()
         setupKeyMonitor()
         setupCaptureCallbacks()
-        restoreSession()
+        loadInitialLibrary()
         refreshUI()
 
         window.center()
         window.makeKeyAndOrderFront(nil)
+        window.makeFirstResponder(nil)
         NSApp.activate(ignoringOtherApps: true)
         DispatchQueue.main.async { [weak self] in
             self?.textView.refreshDocumentSize()
+            self?.scrubber.needsDisplay = true
         }
     }
 
@@ -163,6 +183,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             guard let self, self.isRecording else { return }
             self.latestMicMeter = micLevel
             self.latestSysMeter = sysLevel
+            if micLevel > 0.085 { self.lastMicActiveAt = Date() }
+            if sysLevel > 0.085 { self.lastSysActiveAt = Date() }
             let combined: Float
             switch self.captureSource {
             case .microphone: combined = micLevel
@@ -233,6 +255,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         editMenu.addItem(copyAllItem)
         editItem.submenu = editMenu
 
+        let viewItem = NSMenuItem()
+        menu.addItem(viewItem)
+        let viewMenu = NSMenu(title: "Görünüm")
+        viewMenu.addItem(withTitle: "Kayıt Panelini Göster / Gizle", action: #selector(toggleSidebar), keyEquivalent: "\\")
+        viewItem.submenu = viewMenu
+
         NSApp.mainMenu = menu
     }
 
@@ -240,7 +268,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
 
     private func setupWindow() {
         window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 960, height: 710),
+            contentRect: NSRect(x: 0, y: 0, width: 1160, height: 740),
             styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
             backing: .buffered,
             defer: false
@@ -249,43 +277,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         window.titleVisibility = .hidden
         window.titlebarAppearsTransparent = true
         window.backgroundColor = Theme.bgCanvas
-        window.minSize = NSSize(width: 740, height: 540)
+        window.minSize = NSSize(width: 880, height: 560)
         window.delegate = self
 
         dropRoot = DropTargetView(frame: window.contentView!.bounds)
         dropRoot.autoresizingMask = [.width, .height]
         dropRoot.onDropFile = { [weak self] url in
             guard let self, !self.isBusy, !self.isRecording else { return }
-            self.setSource(url, clearDualTracks: true)
+            self.importAudioFile(url)
         }
         window.contentView = dropRoot
 
-        let rootStack = NSStackView()
-        rootStack.orientation = .vertical
-        rootStack.alignment = .leading
-        rootStack.spacing = 14
-        rootStack.translatesAutoresizingMaskIntoConstraints = false
-        dropRoot.addSubview(rootStack)
-
-        NSLayoutConstraint.activate([
-            rootStack.leadingAnchor.constraint(equalTo: dropRoot.leadingAnchor, constant: 24),
-            rootStack.trailingAnchor.constraint(equalTo: dropRoot.trailingAnchor, constant: -24),
-            rootStack.topAnchor.constraint(equalTo: dropRoot.topAnchor, constant: 38),
-            rootStack.bottomAnchor.constraint(equalTo: dropRoot.bottomAnchor, constant: -18)
-        ])
-
-        // 1. Streamlined Header Bar
-        let headerRow = NSStackView()
-        headerRow.orientation = .horizontal
-        headerRow.alignment = .centerY
-        headerRow.spacing = 8
+        // 1. Streamlined Header Bar (direct Auto Layout)
+        let headerBar = NSView()
+        headerBar.translatesAutoresizingMaskIntoConstraints = false
+        dropRoot.addSubview(headerBar)
 
         let titleLabel = NSTextField(labelWithString: "Mic Man")
         titleLabel.font = Theme.titleFont
         titleLabel.textColor = Theme.textPrimary
-
-        let headerSpacer = NSView()
-        headerSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        titleLabel.translatesAutoresizingMaskIntoConstraints = false
+        headerBar.addSubview(titleLabel)
 
         sourcePickerButton = PillButton(
             title: "\(captureSource.shortTitle) ▾",
@@ -327,34 +339,95 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         )
         primaryActionButton.keyEquivalent = "\r"
 
-        headerRow.addArrangedSubview(titleLabel)
-        headerRow.addArrangedSubview(headerSpacer)
-        headerRow.addArrangedSubview(sourcePickerButton)
-        headerRow.addArrangedSubview(recordButton)
-        headerRow.addArrangedSubview(chooseButton)
-        headerRow.addArrangedSubview(primaryActionButton)
-        rootStack.addArrangedSubview(headerRow)
-        headerRow.widthAnchor.constraint(equalTo: rootStack.widthAnchor).isActive = true
+        sidebarToggleButton = PillButton(
+            title: "",
+            symbol: "sidebar.right",
+            style: .ghost,
+            target: self,
+            action: #selector(toggleSidebar)
+        )
+        sidebarToggleButton.horizontalPadding = 8
+        sidebarToggleButton.buttonHeight = 32
+        sidebarToggleButton.toolTip = "Kayıt panelini göster / gizle (⌘\\)"
 
-        // 2. Top Audio Player Card
+        for b in [sourcePickerButton!, recordButton!, chooseButton!, primaryActionButton!, sidebarToggleButton!] {
+            b.translatesAutoresizingMaskIntoConstraints = false
+            b.setContentHuggingPriority(.required, for: .horizontal)
+            b.setContentCompressionResistancePriority(.required, for: .horizontal)
+            headerBar.addSubview(b)
+        }
+
+        // 2. Two-Column Responsive Body Container
+        bodyContainer = NSView()
+        bodyContainer.translatesAutoresizingMaskIntoConstraints = false
+        dropRoot.addSubview(bodyContainer)
+
+        leftContainer = NSView()
+        leftContainer.translatesAutoresizingMaskIntoConstraints = false
+        bodyContainer.addSubview(leftContainer)
+
+        setupPlayerCard(inside: leftContainer)
+        setupEditorCard(inside: leftContainer)
+        setupFooterRow(inside: leftContainer)
+        setupSidebarCard(inside: bodyContainer)
+
+        leftToSidebarConstraint = leftContainer.trailingAnchor.constraint(equalTo: sidebarCard.leadingAnchor, constant: -14)
+        leftToEdgeConstraint = leftContainer.trailingAnchor.constraint(equalTo: bodyContainer.trailingAnchor)
+        leftToSidebarConstraint.isActive = true
+        leftToEdgeConstraint.isActive = false
+
+        NSLayoutConstraint.activate([
+            headerBar.leadingAnchor.constraint(equalTo: dropRoot.leadingAnchor, constant: 24),
+            headerBar.trailingAnchor.constraint(equalTo: dropRoot.trailingAnchor, constant: -24),
+            headerBar.topAnchor.constraint(equalTo: dropRoot.topAnchor, constant: 38),
+            headerBar.heightAnchor.constraint(equalToConstant: 34),
+
+            titleLabel.leadingAnchor.constraint(equalTo: headerBar.leadingAnchor),
+            titleLabel.centerYAnchor.constraint(equalTo: headerBar.centerYAnchor),
+
+            sidebarToggleButton.trailingAnchor.constraint(equalTo: headerBar.trailingAnchor),
+            sidebarToggleButton.centerYAnchor.constraint(equalTo: headerBar.centerYAnchor),
+
+            primaryActionButton.trailingAnchor.constraint(equalTo: sidebarToggleButton.leadingAnchor, constant: -8),
+            primaryActionButton.centerYAnchor.constraint(equalTo: headerBar.centerYAnchor),
+
+            chooseButton.trailingAnchor.constraint(equalTo: primaryActionButton.leadingAnchor, constant: -8),
+            chooseButton.centerYAnchor.constraint(equalTo: headerBar.centerYAnchor),
+
+            recordButton.trailingAnchor.constraint(equalTo: chooseButton.leadingAnchor, constant: -8),
+            recordButton.centerYAnchor.constraint(equalTo: headerBar.centerYAnchor),
+
+            sourcePickerButton.trailingAnchor.constraint(equalTo: recordButton.leadingAnchor, constant: -8),
+            sourcePickerButton.centerYAnchor.constraint(equalTo: headerBar.centerYAnchor),
+
+            bodyContainer.leadingAnchor.constraint(equalTo: dropRoot.leadingAnchor, constant: 24),
+            bodyContainer.trailingAnchor.constraint(equalTo: dropRoot.trailingAnchor, constant: -24),
+            bodyContainer.topAnchor.constraint(equalTo: headerBar.bottomAnchor, constant: 14),
+            bodyContainer.bottomAnchor.constraint(equalTo: dropRoot.bottomAnchor, constant: -18),
+
+            leftContainer.leadingAnchor.constraint(equalTo: bodyContainer.leadingAnchor),
+            leftContainer.topAnchor.constraint(equalTo: bodyContainer.topAnchor),
+            leftContainer.bottomAnchor.constraint(equalTo: bodyContainer.bottomAnchor),
+
+            sidebarCard.trailingAnchor.constraint(equalTo: bodyContainer.trailingAnchor),
+            sidebarCard.topAnchor.constraint(equalTo: bodyContainer.topAnchor),
+            sidebarCard.bottomAnchor.constraint(equalTo: bodyContainer.bottomAnchor),
+            sidebarCard.widthAnchor.constraint(equalToConstant: 264)
+        ])
+    }
+
+    private func setupPlayerCard(inside container: NSView) {
         playerCard = SurfaceCardView()
         playerCard.translatesAutoresizingMaskIntoConstraints = false
-        rootStack.addArrangedSubview(playerCard)
-        playerCard.widthAnchor.constraint(equalTo: rootStack.widthAnchor).isActive = true
+        container.addSubview(playerCard)
 
         let playerInner = NSStackView()
         playerInner.orientation = .vertical
         playerInner.alignment = .leading
+        playerInner.distribution = .fill
         playerInner.spacing = 10
         playerInner.translatesAutoresizingMaskIntoConstraints = false
         playerCard.addSubview(playerInner)
-
-        NSLayoutConstraint.activate([
-            playerInner.leadingAnchor.constraint(equalTo: playerCard.leadingAnchor, constant: 18),
-            playerInner.trailingAnchor.constraint(equalTo: playerCard.trailingAnchor, constant: -18),
-            playerInner.topAnchor.constraint(equalTo: playerCard.topAnchor, constant: 14),
-            playerInner.bottomAnchor.constraint(equalTo: playerCard.bottomAnchor, constant: -14)
-        ])
 
         emptyPlayerLabel = NSTextField(labelWithString: "Ses dosyası sürükleyin, “Ses Seç…”e tıklayın ya da “Kayıt” ile doğrudan ses alın")
         emptyPlayerLabel.font = Theme.metaFont
@@ -369,36 +442,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         loadedPlayerStack = NSStackView()
         loadedPlayerStack.orientation = .vertical
         loadedPlayerStack.alignment = .leading
+        loadedPlayerStack.distribution = .fill
         loadedPlayerStack.spacing = 10
         playerInner.addArrangedSubview(loadedPlayerStack)
-        loadedPlayerStack.widthAnchor.constraint(equalTo: loadedPlayerStack.superview!.widthAnchor).isActive = true
+        loadedPlayerStack.widthAnchor.constraint(equalTo: playerInner.widthAnchor).isActive = true
 
-        // Top Meta Row: File Name + Contextual Status Badge (hidden when idle)
-        let fileMetaRow = NSStackView()
-        fileMetaRow.orientation = .horizontal
-        fileMetaRow.alignment = .centerY
-        fileMetaRow.spacing = 10
+        // Meta row (direct Auto Layout so fileNameLabel stretches cleanly)
+        let fileMetaRow = NSView()
+        fileMetaRow.translatesAutoresizingMaskIntoConstraints = false
 
         fileNameLabel = NSTextField(labelWithString: "")
         fileNameLabel.font = Theme.cardTitleFont
         fileNameLabel.textColor = Theme.textPrimary
         fileNameLabel.lineBreakMode = .byTruncatingMiddle
+        fileNameLabel.translatesAutoresizingMaskIntoConstraints = false
         fileNameLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-
-        let metaSpacer = NSView()
-        metaSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        fileMetaRow.addSubview(fileNameLabel)
 
         statusBadge = PillBadgeView(text: "")
+        statusBadge.translatesAutoresizingMaskIntoConstraints = false
         statusBadge.setContentHuggingPriority(.required, for: .horizontal)
+        statusBadge.setContentCompressionResistancePriority(.required, for: .horizontal)
         statusBadge.isHidden = true
+        fileMetaRow.addSubview(statusBadge)
 
-        fileMetaRow.addArrangedSubview(fileNameLabel)
-        fileMetaRow.addArrangedSubview(metaSpacer)
-        fileMetaRow.addArrangedSubview(statusBadge)
         loadedPlayerStack.addArrangedSubview(fileMetaRow)
         fileMetaRow.widthAnchor.constraint(equalTo: loadedPlayerStack.widthAnchor).isActive = true
 
-        // Progress Row (visible only while transcribing)
         progressRow = NSStackView()
         progressRow.orientation = .vertical
         progressRow.alignment = .leading
@@ -410,43 +480,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         progressBar.widthAnchor.constraint(equalTo: progressRow.widthAnchor).isActive = true
         progressBar.heightAnchor.constraint(equalToConstant: 4).isActive = true
 
-        let progressTextRow = NSStackView()
-        progressTextRow.orientation = .horizontal
-        progressTextRow.alignment = .centerY
-        progressTextRow.spacing = 8
+        let progressTextRow = NSView()
+        progressTextRow.translatesAutoresizingMaskIntoConstraints = false
 
         progressLabel = NSTextField(labelWithString: "Hazırlanıyor…")
         progressLabel.font = Theme.smallMetaFont
         progressLabel.textColor = Theme.textSecondary
         progressLabel.lineBreakMode = .byTruncatingTail
+        progressLabel.translatesAutoresizingMaskIntoConstraints = false
         progressLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-
-        let progSpacer = NSView()
-        progSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        progressTextRow.addSubview(progressLabel)
 
         elapsedLabel = NSTextField(labelWithString: "00:00")
         elapsedLabel.font = Theme.monoTimeFont
         elapsedLabel.textColor = Theme.activeWordText
+        elapsedLabel.translatesAutoresizingMaskIntoConstraints = false
         elapsedLabel.setContentHuggingPriority(.required, for: .horizontal)
+        progressTextRow.addSubview(elapsedLabel)
 
-        progressTextRow.addArrangedSubview(progressLabel)
-        progressTextRow.addArrangedSubview(progSpacer)
-        progressTextRow.addArrangedSubview(elapsedLabel)
         progressRow.addArrangedSubview(progressTextRow)
         progressTextRow.widthAnchor.constraint(equalTo: progressRow.widthAnchor).isActive = true
-
         loadedPlayerStack.addArrangedSubview(progressRow)
         progressRow.widthAnchor.constraint(equalTo: loadedPlayerStack.widthAnchor).isActive = true
 
-        // Audio Transport & Waveform Row (no -5s/+5s clutter; use Left/Right arrows)
-        let transportRow = NSStackView()
-        transportRow.orientation = .horizontal
-        transportRow.alignment = .centerY
-        transportRow.spacing = 12
+        // Transport & Waveform Row (direct Auto Layout so WaveformScrubberView fills 100% available space)
+        let transportRow = NSView()
+        transportRow.translatesAutoresizingMaskIntoConstraints = false
 
         playButton = CirclePlayButton(target: self, action: #selector(togglePlayPause))
+        playButton.translatesAutoresizingMaskIntoConstraints = false
+        playButton.setContentHuggingPriority(.required, for: .horizontal)
+        transportRow.addSubview(playButton)
 
         scrubber = WaveformScrubberView()
+        scrubber.translatesAutoresizingMaskIntoConstraints = false
         scrubber.onScrubChanged = { [weak self] time in
             guard let self else { return }
             self.isScrubbing = true
@@ -461,13 +528,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
                 self.refreshUI()
             }
         }
-        scrubber.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        transportRow.addSubview(scrubber)
 
         timeLabel = NSTextField(labelWithString: "00:00 / 00:00")
         timeLabel.font = Theme.monoTimeFont
         timeLabel.textColor = Theme.textSecondary
         timeLabel.alignment = .right
+        timeLabel.translatesAutoresizingMaskIntoConstraints = false
         timeLabel.setContentHuggingPriority(.required, for: .horizontal)
+        timeLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+        transportRow.addSubview(timeLabel)
 
         rateButton = PillButton(title: "1×", symbol: nil, style: .ghost, target: self, action: #selector(cyclePlaybackRate))
         rateButton.horizontalPadding = 9
@@ -475,20 +545,61 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         rateButton.cornerRadius = 7
         rateButton.customFont = Theme.monoTimeFont
         rateButton.toolTip = "Oynatma hızı"
+        rateButton.translatesAutoresizingMaskIntoConstraints = false
+        rateButton.setContentHuggingPriority(.required, for: .horizontal)
+        rateButton.setContentCompressionResistancePriority(.required, for: .horizontal)
+        transportRow.addSubview(rateButton)
 
-        transportRow.addArrangedSubview(playButton)
-        transportRow.addArrangedSubview(scrubber)
-        transportRow.addArrangedSubview(timeLabel)
-        transportRow.addArrangedSubview(rateButton)
         loadedPlayerStack.addArrangedSubview(transportRow)
         transportRow.widthAnchor.constraint(equalTo: loadedPlayerStack.widthAnchor).isActive = true
 
-        // 3. Transcript Editor Card (Toolbar + Scrollable TextView)
+        NSLayoutConstraint.activate([
+            playerCard.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+            playerCard.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+            playerCard.topAnchor.constraint(equalTo: container.topAnchor),
+
+            playerInner.leadingAnchor.constraint(equalTo: playerCard.leadingAnchor, constant: 18),
+            playerInner.trailingAnchor.constraint(equalTo: playerCard.trailingAnchor, constant: -18),
+            playerInner.topAnchor.constraint(equalTo: playerCard.topAnchor, constant: 14),
+            playerInner.bottomAnchor.constraint(equalTo: playerCard.bottomAnchor, constant: -14),
+
+            fileMetaRow.heightAnchor.constraint(equalToConstant: 22),
+            fileNameLabel.leadingAnchor.constraint(equalTo: fileMetaRow.leadingAnchor),
+            fileNameLabel.centerYAnchor.constraint(equalTo: fileMetaRow.centerYAnchor),
+            fileNameLabel.trailingAnchor.constraint(lessThanOrEqualTo: statusBadge.leadingAnchor, constant: -10),
+            statusBadge.trailingAnchor.constraint(equalTo: fileMetaRow.trailingAnchor),
+            statusBadge.centerYAnchor.constraint(equalTo: fileMetaRow.centerYAnchor),
+
+            progressTextRow.heightAnchor.constraint(equalToConstant: 16),
+            progressLabel.leadingAnchor.constraint(equalTo: progressTextRow.leadingAnchor),
+            progressLabel.centerYAnchor.constraint(equalTo: progressTextRow.centerYAnchor),
+            progressLabel.trailingAnchor.constraint(lessThanOrEqualTo: elapsedLabel.leadingAnchor, constant: -8),
+            elapsedLabel.trailingAnchor.constraint(equalTo: progressTextRow.trailingAnchor),
+            elapsedLabel.centerYAnchor.constraint(equalTo: progressTextRow.centerYAnchor),
+
+            transportRow.heightAnchor.constraint(equalToConstant: 44),
+            playButton.leadingAnchor.constraint(equalTo: transportRow.leadingAnchor),
+            playButton.centerYAnchor.constraint(equalTo: transportRow.centerYAnchor),
+            playButton.widthAnchor.constraint(equalToConstant: 38),
+            playButton.heightAnchor.constraint(equalToConstant: 38),
+
+            rateButton.trailingAnchor.constraint(equalTo: transportRow.trailingAnchor),
+            rateButton.centerYAnchor.constraint(equalTo: transportRow.centerYAnchor),
+
+            timeLabel.trailingAnchor.constraint(equalTo: rateButton.leadingAnchor, constant: -8),
+            timeLabel.centerYAnchor.constraint(equalTo: transportRow.centerYAnchor),
+
+            scrubber.leadingAnchor.constraint(equalTo: playButton.trailingAnchor, constant: 12),
+            scrubber.trailingAnchor.constraint(equalTo: timeLabel.leadingAnchor, constant: -12),
+            scrubber.topAnchor.constraint(equalTo: transportRow.topAnchor),
+            scrubber.bottomAnchor.constraint(equalTo: transportRow.bottomAnchor)
+        ])
+    }
+
+    private func setupEditorCard(inside container: NSView) {
         editorCard = SurfaceCardView()
         editorCard.translatesAutoresizingMaskIntoConstraints = false
-        rootStack.addArrangedSubview(editorCard)
-        editorCard.widthAnchor.constraint(equalTo: rootStack.widthAnchor).isActive = true
-        editorCard.heightAnchor.constraint(greaterThanOrEqualToConstant: 260).isActive = true
+        container.addSubview(editorCard)
 
         let toolbarView = NSView()
         toolbarView.wantsLayer = true
@@ -514,6 +625,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         editToggleButton.cornerRadius = 7
         editToggleButton.customFont = Theme.badgeFont
         editToggleButton.toolTip = "Metni düzenle / dinleme moduna dön"
+        editToggleButton.translatesAutoresizingMaskIntoConstraints = false
+        toolbarView.addSubview(editToggleButton)
 
         resumeFollowButton = PillButton(
             title: "Takibe dön",
@@ -527,6 +640,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         resumeFollowButton.cornerRadius = 7
         resumeFollowButton.customFont = Theme.badgeFont
         resumeFollowButton.isHidden = true
+        resumeFollowButton.translatesAutoresizingMaskIntoConstraints = false
+        toolbarView.addSubview(resumeFollowButton)
 
         searchField = NSSearchField()
         searchField.placeholderString = "Ara… (⌘F)"
@@ -537,7 +652,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         searchField.target = self
         searchField.action = #selector(searchFieldSubmitted)
         searchField.translatesAutoresizingMaskIntoConstraints = false
-        searchField.widthAnchor.constraint(equalToConstant: 185).isActive = true
+        searchField.widthAnchor.constraint(equalToConstant: 190).isActive = true
 
         searchCountLabel = NSTextField(labelWithString: "")
         searchCountLabel.font = Theme.monoTimeFont
@@ -557,18 +672,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         searchNextButton.cornerRadius = 6
         searchNextButton.isHidden = true
 
-        let tbSpacer = NSView()
-        tbSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
-
-        let toolbarStack = NSStackView(views: [
-            editToggleButton, resumeFollowButton, tbSpacer,
-            searchField, searchCountLabel, searchPrevButton, searchNextButton
-        ])
-        toolbarStack.orientation = .horizontal
-        toolbarStack.alignment = .centerY
-        toolbarStack.spacing = 6
-        toolbarStack.translatesAutoresizingMaskIntoConstraints = false
-        toolbarView.addSubview(toolbarStack)
+        let searchGroup = NSStackView(views: [searchField, searchCountLabel, searchPrevButton, searchNextButton])
+        searchGroup.orientation = .horizontal
+        searchGroup.alignment = .centerY
+        searchGroup.spacing = 5
+        searchGroup.translatesAutoresizingMaskIntoConstraints = false
+        toolbarView.addSubview(searchGroup)
 
         let (scroll, tv) = SyncedTextView.makeScrollableEditor()
         scrollView = scroll
@@ -605,14 +714,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         editorCard.addSubview(placeholderLabel)
 
         NSLayoutConstraint.activate([
+            editorCard.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+            editorCard.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+            editorCard.topAnchor.constraint(equalTo: playerCard.bottomAnchor, constant: 12),
+            editorCard.heightAnchor.constraint(greaterThanOrEqualToConstant: 240),
+
             toolbarView.leadingAnchor.constraint(equalTo: editorCard.leadingAnchor),
             toolbarView.trailingAnchor.constraint(equalTo: editorCard.trailingAnchor),
             toolbarView.topAnchor.constraint(equalTo: editorCard.topAnchor),
             toolbarView.heightAnchor.constraint(equalToConstant: 40),
 
-            toolbarStack.leadingAnchor.constraint(equalTo: toolbarView.leadingAnchor, constant: 14),
-            toolbarStack.trailingAnchor.constraint(equalTo: toolbarView.trailingAnchor, constant: -14),
-            toolbarStack.centerYAnchor.constraint(equalTo: toolbarView.centerYAnchor),
+            editToggleButton.leadingAnchor.constraint(equalTo: toolbarView.leadingAnchor, constant: 14),
+            editToggleButton.centerYAnchor.constraint(equalTo: toolbarView.centerYAnchor),
+
+            resumeFollowButton.leadingAnchor.constraint(equalTo: editToggleButton.trailingAnchor, constant: 6),
+            resumeFollowButton.centerYAnchor.constraint(equalTo: toolbarView.centerYAnchor),
+
+            searchGroup.trailingAnchor.constraint(equalTo: toolbarView.trailingAnchor, constant: -14),
+            searchGroup.centerYAnchor.constraint(equalTo: toolbarView.centerYAnchor),
 
             toolbarDivider.leadingAnchor.constraint(equalTo: editorCard.leadingAnchor),
             toolbarDivider.trailingAnchor.constraint(equalTo: editorCard.trailingAnchor),
@@ -628,32 +747,380 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             placeholderLabel.trailingAnchor.constraint(equalTo: scrollView.trailingAnchor, constant: -28),
             placeholderLabel.topAnchor.constraint(equalTo: scrollView.topAnchor, constant: 20)
         ])
+    }
 
-        // 4. Minimal Bottom Footer Row
-        let footerRow = NSStackView()
-        footerRow.orientation = .horizontal
-        footerRow.alignment = .centerY
-        footerRow.spacing = 10
+    private func setupFooterRow(inside container: NSView) {
+        let footerBar = NSView()
+        footerBar.translatesAutoresizingMaskIntoConstraints = false
+        container.addSubview(footerBar)
 
         footerHintLabel = NSTextField(labelWithString: "")
         footerHintLabel.font = Theme.smallMetaFont
         footerHintLabel.textColor = Theme.textSecondary
         footerHintLabel.lineBreakMode = .byTruncatingTail
+        footerHintLabel.translatesAutoresizingMaskIntoConstraints = false
         footerHintLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-
-        let footerSpacer = NSView()
-        footerSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        footerBar.addSubview(footerHintLabel)
 
         copyButton = PillButton(title: "Kopyala", symbol: "doc.on.doc", style: .secondary, target: self, action: #selector(copyAll))
+        copyButton.translatesAutoresizingMaskIntoConstraints = false
+        copyButton.setContentHuggingPriority(.required, for: .horizontal)
+        footerBar.addSubview(copyButton)
+
         saveButton = PillButton(title: "TXT Kaydet…", symbol: "square.and.arrow.down", style: .secondary, target: self, action: #selector(saveTXT))
         saveButton.keyEquivalent = "s"
+        saveButton.translatesAutoresizingMaskIntoConstraints = false
+        saveButton.setContentHuggingPriority(.required, for: .horizontal)
+        footerBar.addSubview(saveButton)
 
-        footerRow.addArrangedSubview(footerHintLabel)
-        footerRow.addArrangedSubview(footerSpacer)
-        footerRow.addArrangedSubview(copyButton)
-        footerRow.addArrangedSubview(saveButton)
-        rootStack.addArrangedSubview(footerRow)
-        footerRow.widthAnchor.constraint(equalTo: rootStack.widthAnchor).isActive = true
+        NSLayoutConstraint.activate([
+            footerBar.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+            footerBar.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+            footerBar.bottomAnchor.constraint(equalTo: container.bottomAnchor),
+            footerBar.topAnchor.constraint(equalTo: editorCard.bottomAnchor, constant: 10),
+            footerBar.heightAnchor.constraint(equalToConstant: 32),
+
+            footerHintLabel.leadingAnchor.constraint(equalTo: footerBar.leadingAnchor),
+            footerHintLabel.centerYAnchor.constraint(equalTo: footerBar.centerYAnchor),
+            footerHintLabel.trailingAnchor.constraint(lessThanOrEqualTo: copyButton.leadingAnchor, constant: -10),
+
+            saveButton.trailingAnchor.constraint(equalTo: footerBar.trailingAnchor),
+            saveButton.centerYAnchor.constraint(equalTo: footerBar.centerYAnchor),
+
+            copyButton.trailingAnchor.constraint(equalTo: saveButton.leadingAnchor, constant: -8),
+            copyButton.centerYAnchor.constraint(equalTo: footerBar.centerYAnchor)
+        ])
+    }
+
+    private func setupSidebarCard(inside container: NSView) {
+        sidebarCard = SurfaceCardView()
+        sidebarCard.translatesAutoresizingMaskIntoConstraints = false
+        sidebarCard.layer?.masksToBounds = true
+        container.addSubview(sidebarCard)
+
+        let sbHeader = NSView()
+        sbHeader.wantsLayer = true
+        sbHeader.layer?.backgroundColor = Theme.bgHeader.cgColor
+        sbHeader.translatesAutoresizingMaskIntoConstraints = false
+        sidebarCard.addSubview(sbHeader)
+
+        let sbTitle = NSTextField(labelWithString: "Kayıtlar")
+        sbTitle.font = NSFont.systemFont(ofSize: 13, weight: .semibold)
+        sbTitle.textColor = Theme.textPrimary
+        sbTitle.translatesAutoresizingMaskIntoConstraints = false
+        sbHeader.addSubview(sbTitle)
+
+        sidebarCountLabel = NSTextField(labelWithString: "0")
+        sidebarCountLabel.font = Theme.monoTimeFont
+        sidebarCountLabel.textColor = Theme.textMuted
+        sidebarCountLabel.translatesAutoresizingMaskIntoConstraints = false
+        sbHeader.addSubview(sidebarCountLabel)
+
+        openLibraryButton = PillButton(
+            title: "",
+            symbol: "folder",
+            style: .ghost,
+            target: self,
+            action: #selector(openLibraryFolder)
+        )
+        openLibraryButton.buttonHeight = 26
+        openLibraryButton.horizontalPadding = 7
+        openLibraryButton.cornerRadius = 6
+        openLibraryButton.toolTip = "Kayıt kütüphanesini Finder’da aç"
+        openLibraryButton.translatesAutoresizingMaskIntoConstraints = false
+        sbHeader.addSubview(openLibraryButton)
+
+        let sbDivider = NSView()
+        sbDivider.wantsLayer = true
+        sbDivider.layer?.backgroundColor = Theme.borderSubtle.cgColor
+        sbDivider.translatesAutoresizingMaskIntoConstraints = false
+        sidebarCard.addSubview(sbDivider)
+
+        sidebarScrollView = NSScrollView()
+        sidebarScrollView.hasVerticalScroller = true
+        sidebarScrollView.hasHorizontalScroller = false
+        sidebarScrollView.autohidesScrollers = true
+        sidebarScrollView.borderType = .noBorder
+        sidebarScrollView.drawsBackground = false
+        sidebarScrollView.scrollerStyle = .overlay
+        sidebarScrollView.translatesAutoresizingMaskIntoConstraints = false
+
+        sidebarDocView = FlippedStackContainer()
+        sidebarDocView.translatesAutoresizingMaskIntoConstraints = false
+
+        sidebarStack = NSStackView()
+        sidebarStack.orientation = .vertical
+        sidebarStack.alignment = .leading
+        sidebarStack.spacing = 8
+        sidebarStack.translatesAutoresizingMaskIntoConstraints = false
+        sidebarDocView.addSubview(sidebarStack)
+
+        sidebarScrollView.documentView = sidebarDocView
+        sidebarCard.addSubview(sidebarScrollView)
+
+        sidebarEmptyLabel = NSTextField(labelWithString: "Henüz kayıt yok")
+        sidebarEmptyLabel.font = Theme.smallMetaFont
+        sidebarEmptyLabel.textColor = Theme.textMuted
+        sidebarEmptyLabel.alignment = .center
+        sidebarEmptyLabel.translatesAutoresizingMaskIntoConstraints = false
+        sidebarCard.addSubview(sidebarEmptyLabel)
+
+        NSLayoutConstraint.activate([
+            sbHeader.leadingAnchor.constraint(equalTo: sidebarCard.leadingAnchor),
+            sbHeader.trailingAnchor.constraint(equalTo: sidebarCard.trailingAnchor),
+            sbHeader.topAnchor.constraint(equalTo: sidebarCard.topAnchor),
+            sbHeader.heightAnchor.constraint(equalToConstant: 40),
+
+            sbTitle.leadingAnchor.constraint(equalTo: sbHeader.leadingAnchor, constant: 14),
+            sbTitle.centerYAnchor.constraint(equalTo: sbHeader.centerYAnchor),
+
+            sidebarCountLabel.leadingAnchor.constraint(equalTo: sbTitle.trailingAnchor, constant: 6),
+            sidebarCountLabel.centerYAnchor.constraint(equalTo: sbHeader.centerYAnchor),
+
+            openLibraryButton.trailingAnchor.constraint(equalTo: sbHeader.trailingAnchor, constant: -10),
+            openLibraryButton.centerYAnchor.constraint(equalTo: sbHeader.centerYAnchor),
+
+            sbDivider.leadingAnchor.constraint(equalTo: sidebarCard.leadingAnchor),
+            sbDivider.trailingAnchor.constraint(equalTo: sidebarCard.trailingAnchor),
+            sbDivider.topAnchor.constraint(equalTo: sbHeader.bottomAnchor),
+            sbDivider.heightAnchor.constraint(equalToConstant: 1),
+
+            sidebarScrollView.leadingAnchor.constraint(equalTo: sidebarCard.leadingAnchor),
+            sidebarScrollView.trailingAnchor.constraint(equalTo: sidebarCard.trailingAnchor),
+            sidebarScrollView.topAnchor.constraint(equalTo: sbDivider.bottomAnchor),
+            sidebarScrollView.bottomAnchor.constraint(equalTo: sidebarCard.bottomAnchor),
+
+            sidebarDocView.leadingAnchor.constraint(equalTo: sidebarScrollView.contentView.leadingAnchor),
+            sidebarDocView.trailingAnchor.constraint(equalTo: sidebarScrollView.contentView.trailingAnchor),
+            sidebarDocView.topAnchor.constraint(equalTo: sidebarScrollView.contentView.topAnchor),
+            sidebarDocView.widthAnchor.constraint(equalTo: sidebarScrollView.contentView.widthAnchor),
+
+            sidebarStack.leadingAnchor.constraint(equalTo: sidebarDocView.leadingAnchor, constant: 10),
+            sidebarStack.trailingAnchor.constraint(equalTo: sidebarDocView.trailingAnchor, constant: -10),
+            sidebarStack.topAnchor.constraint(equalTo: sidebarDocView.topAnchor, constant: 10),
+            sidebarStack.bottomAnchor.constraint(equalTo: sidebarDocView.bottomAnchor, constant: -10),
+
+            sidebarEmptyLabel.centerXAnchor.constraint(equalTo: sidebarScrollView.centerXAnchor),
+            sidebarEmptyLabel.centerYAnchor.constraint(equalTo: sidebarScrollView.centerYAnchor)
+        ])
+    }
+
+    // MARK: - Library Management
+
+    private func loadInitialLibrary() {
+        items = library.loadItems()
+        rebuildSidebarCards()
+        if let first = items.first {
+            selectItem(id: first.id)
+        }
+        for item in items where item.miniPeaks.isEmpty || item.duration <= 0 {
+            extractSidebarMetadataIfNeeded(for: item)
+        }
+    }
+
+    private func rebuildSidebarCards() {
+        for view in sidebarStack.arrangedSubviews {
+            sidebarStack.removeArrangedSubview(view)
+            view.removeFromSuperview()
+        }
+        cardViewsByID.removeAll()
+
+        sidebarCountLabel.stringValue = "\(items.count)"
+        sidebarEmptyLabel.isHidden = !items.isEmpty
+
+        for item in items {
+            let card = RecordingCardView(
+                item: item,
+                isSelected: item.id == selectedItemID,
+                dateText: formatCardDate(item.createdAt),
+                durationText: item.duration > 0 ? formatTime(item.duration) : "--:--"
+            )
+            card.onSelect = { [weak self] id in
+                self?.selectItem(id: id)
+            }
+            card.onRename = { [weak self] id in
+                self?.promptRenameItem(id: id)
+            }
+            card.onRevealInFinder = { [weak self] id in
+                self?.revealItemInFinder(id: id)
+            }
+            card.onDelete = { [weak self] id in
+                self?.confirmDeleteItem(id: id)
+            }
+            sidebarStack.addArrangedSubview(card)
+            card.widthAnchor.constraint(equalTo: sidebarStack.widthAnchor).isActive = true
+            cardViewsByID[item.id] = card
+        }
+
+        sidebarDocView.layoutSubtreeIfNeeded()
+    }
+
+    private func updateSidebarSelectionVisuals() {
+        for (id, card) in cardViewsByID {
+            card.isSelected = (id == selectedItemID)
+        }
+    }
+
+    private func refreshCard(for id: UUID) {
+        guard let item = items.first(where: { $0.id == id }), let card = cardViewsByID[id] else { return }
+        card.updateContent(
+            item: item,
+            dateText: formatCardDate(item.createdAt),
+            durationText: item.duration > 0 ? formatTime(item.duration) : "--:--"
+        )
+    }
+
+    private func extractSidebarMetadataIfNeeded(for item: RecordingItem) {
+        guard let url = library.audioURL(for: item) else { return }
+        let itemID = item.id
+        let asset = AVURLAsset(url: url)
+
+        Task { @MainActor [weak self] in
+            let loaded = (try? await asset.load(.duration)) ?? .zero
+            let sec = CMTimeGetSeconds(loaded)
+            guard let self else { return }
+            if sec.isFinite && sec > 0 {
+                self.library.updateMetadata(for: itemID, duration: sec)
+                if let idx = self.items.firstIndex(where: { $0.id == itemID }) {
+                    self.items[idx].duration = sec
+                    self.refreshCard(for: itemID)
+                }
+            }
+        }
+
+        WaveformExtractor.extractAsync(from: url, barCount: 56) { [weak self] bars in
+            guard let self else { return }
+            self.library.updateMetadata(for: itemID, miniPeaks: bars)
+            if let idx = self.items.firstIndex(where: { $0.id == itemID }) {
+                self.items[idx].miniPeaks = bars
+                self.refreshCard(for: itemID)
+            }
+        }
+    }
+
+    private func selectItem(id: UUID) {
+        guard !isBusy && !isRecording && !isTransitioningRecording else { return }
+        guard let item = items.first(where: { $0.id == id }) else { return }
+
+        selectedItemID = id
+        updateSidebarSelectionVisuals()
+        hasTransientErrorBadge = false
+
+        micTrackURL = library.micTrackURL(for: item)
+        sysTrackURL = library.sysTrackURL(for: item)
+        document = library.loadDocument(for: item)
+        setProgrammaticText(document.text)
+
+        if let audioURL = library.audioURL(for: item) {
+            source = audioURL
+            fileNameLabel.stringValue = item.title
+            fileNameLabel.toolTip = audioURL.path
+            loadAudio(url: audioURL, itemID: item.id, cachedDuration: item.duration)
+        } else {
+            source = nil
+            teardownPlayer()
+            fileNameLabel.stringValue = item.title
+            fileNameLabel.toolTip = nil
+        }
+        refreshUI()
+    }
+
+    private func importAudioFile(_ url: URL) {
+        let title = url.deletingPathExtension().lastPathComponent
+        do {
+            let item = try library.addRecording(
+                title: title,
+                origin: .imported,
+                sourceAudioURL: url,
+                moveAudio: false
+            )
+            items = library.allItems()
+            rebuildSidebarCards()
+            selectItem(id: item.id)
+        } catch {
+            showError("Ses dosyası kütüphaneye eklenemedi: \(error.localizedDescription)")
+        }
+    }
+
+    private func promptRenameItem(id: UUID) {
+        guard let item = items.first(where: { $0.id == id }) else { return }
+        let alert = NSAlert()
+        alert.messageText = "Kaydı Yeniden Adlandır"
+        alert.addButton(withTitle: "Kaydet")
+        alert.addButton(withTitle: "Vazgeç")
+        let input = NSTextField(frame: NSRect(x: 0, y: 0, width: 280, height: 24))
+        input.stringValue = item.title
+        alert.accessoryView = input
+        alert.window.initialFirstResponder = input
+
+        if alert.runModal() == .alertFirstButtonReturn {
+            let newTitle = input.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !newTitle.isEmpty else { return }
+            library.renameItem(id, to: newTitle)
+            items = library.allItems()
+            refreshCard(for: id)
+            if selectedItemID == id {
+                fileNameLabel.stringValue = newTitle
+            }
+        }
+    }
+
+    private func revealItemInFinder(id: UUID) {
+        guard let item = items.first(where: { $0.id == id }) else { return }
+        if let audio = library.audioURL(for: item) {
+            NSWorkspace.shared.activateFileViewerSelecting([audio])
+        } else {
+            NSWorkspace.shared.activateFileViewerSelecting([library.itemFolderURL(for: item)])
+        }
+    }
+
+    private func confirmDeleteItem(id: UUID) {
+        guard !isBusy && !isRecording else { return }
+        guard let item = items.first(where: { $0.id == id }) else { return }
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "“\(item.title)” silinsin mi?"
+        alert.informativeText = "Ses kaydı ve deşifre metni Mic Man kütüphanesinden kalıcı olarak silinecek."
+        alert.addButton(withTitle: "Sil")
+        alert.addButton(withTitle: "Vazgeç")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+
+        let wasSelected = (selectedItemID == id)
+        library.deleteItem(id)
+        items = library.allItems()
+        if wasSelected {
+            selectedItemID = nil
+            teardownPlayer()
+            source = nil
+            micTrackURL = nil
+            sysTrackURL = nil
+            document = .empty
+            setProgrammaticText("")
+        }
+        rebuildSidebarCards()
+        if wasSelected, let next = items.first {
+            selectItem(id: next.id)
+        } else {
+            refreshUI()
+        }
+    }
+
+    @objc func openLibraryFolder() {
+        try? fm.createDirectory(at: library.rootDir, withIntermediateDirectories: true)
+        NSWorkspace.shared.open(library.rootDir)
+    }
+
+    @objc func toggleSidebar() {
+        isSidebarVisible.toggle()
+        sidebarCard.isHidden = !isSidebarVisible
+        leftToSidebarConstraint.isActive = isSidebarVisible
+        leftToEdgeConstraint.isActive = !isSidebarVisible
+        refreshUI()
+        window.contentView?.layoutSubtreeIfNeeded()
+        DispatchQueue.main.async { [weak self] in
+            self?.textView.refreshDocumentSize()
+            self?.scrubber.needsDisplay = true
+        }
     }
 
     // MARK: - Refresh & Status
@@ -792,6 +1259,65 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
 
     func windowDidResize(_ notification: Notification) {
         textView.refreshDocumentSize()
+        scrubber.needsDisplay = true
+    }
+
+    func verifyResponsiveLayout() -> Bool {
+        setupWindow()
+        let samplePeaks = (0..<180).map { i -> Float in Float(0.2 + 0.7 * abs(sin(Double(i) * 0.25))) }
+        let sampleItem = RecordingItem(
+            id: UUID(),
+            title: "Çok Uzun Bir Toplantı Kaydı Başlığı Testi • 29 Kas",
+            createdAt: Date(),
+            duration: 1908,
+            origin: .meetingBoth,
+            audioFileName: "ses.m4a",
+            micTrackFileName: nil,
+            sysTrackFileName: nil,
+            wordCount: 1174,
+            miniPeaks: samplePeaks
+        )
+        items = [sampleItem]
+        selectedItemID = sampleItem.id
+        rebuildSidebarCards()
+        fileNameLabel.stringValue = sampleItem.title
+        audioDuration = 1908
+        scrubber.duration = 1908
+        scrubber.peaks = samplePeaks
+        refreshUI()
+
+        for size in [NSSize(width: 880, height: 560), NSSize(width: 1160, height: 740), NSSize(width: 1440, height: 860)] {
+            window.setContentSize(size)
+            dropRoot.layoutSubtreeIfNeeded()
+
+            let gap = sidebarCard.frame.minX - leftContainer.frame.maxX
+            let rightGap = bodyContainer.bounds.maxX - sidebarCard.frame.maxX
+            guard abs(gap - 14) < 1.5, abs(rightGap) < 1.5 else {
+                fputs("Layout gap mismatch at \(size): gap=\(gap), rightGap=\(rightGap)\n", stderr)
+                return false
+            }
+            guard scrubber.frame.width > 240 else {
+                fputs("Scrubber too narrow at \(size): \(scrubber.frame.width)\n", stderr)
+                return false
+            }
+            if let card = cardViewsByID[sampleItem.id] {
+                let cardW = card.frame.width
+                let sbW = sidebarCard.frame.width
+                guard cardW > 200 && cardW <= sbW - 18 else {
+                    fputs("Card width mismatch at \(size): cardW=\(cardW), sbW=\(sbW)\n", stderr)
+                    return false
+                }
+            }
+        }
+
+        toggleSidebar()
+        dropRoot.layoutSubtreeIfNeeded()
+        let fullWidthDiff = abs(leftContainer.frame.maxX - bodyContainer.bounds.maxX)
+        guard sidebarCard.isHidden, fullWidthDiff < 1.5 else {
+            fputs("Collapsed sidebar leftContainer did not expand: diff=\(fullWidthDiff)\n", stderr)
+            return false
+        }
+        return true
     }
 
     @objc private func toggleEditMode() {
@@ -924,51 +1450,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         }
     }
 
-    // MARK: - Persistence
+    // MARK: - Persistence & Styling
 
-    private func persist() {
-        do {
-            try fm.createDirectory(at: supportDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-            try textView.string.write(to: draftTextURL, atomically: true, encoding: .utf8)
-            var docToSave = document
-            docToSave.text = textView.string
-            let session = SavedSession(
-                audioPath: source?.path,
-                micTrackPath: micTrackURL?.path,
-                sysTrackPath: sysTrackURL?.path,
-                document: docToSave
-            )
-            let data = try JSONEncoder().encode(session)
-            try data.write(to: sessionJSONURL, options: .atomic)
-        } catch {
-            footerHintLabel.stringValue = "Otomatik saklama başarısız; metni TXT olarak kaydedin."
-        }
-    }
-
-    private func restoreSession() {
-        let candidateSessionURL = fm.fileExists(atPath: sessionJSONURL.path)
-            ? sessionJSONURL
-            : legacySupportDir.appendingPathComponent("son-oturum.json")
-
-        if let data = try? Data(contentsOf: candidateSessionURL),
-           let session = try? JSONDecoder().decode(SavedSession.self, from: data) {
-            micTrackURL = session.micTrackPath.flatMap { fm.fileExists(atPath: $0) ? URL(fileURLWithPath: $0) : nil }
-            sysTrackURL = session.sysTrackPath.flatMap { fm.fileExists(atPath: $0) ? URL(fileURLWithPath: $0) : nil }
-            document = session.document
-            setProgrammaticText(session.document.text)
-            if let path = session.audioPath, fm.fileExists(atPath: path) {
-                setSource(URL(fileURLWithPath: path), resetTranscriptTiming: false, clearDualTracks: false)
-            }
-            return
-        }
-
-        let candidateDraftURL = fm.fileExists(atPath: draftTextURL.path)
-            ? draftTextURL
-            : legacySupportDir.appendingPathComponent("son-metin.txt")
-        if let text = try? String(contentsOf: candidateDraftURL, encoding: .utf8), !text.isEmpty {
-            document = TranscriptDocument(text: text, segments: [], words: [])
-            setProgrammaticText(text)
-        }
+    private func persistCurrentDocument() {
+        guard let selectedItemID else { return }
+        var docToSave = document
+        docToSave.text = textView.string
+        library.saveDocument(docToSave, for: selectedItemID)
+        items = library.allItems()
+        refreshCard(for: selectedItemID)
     }
 
     private func setProgrammaticText(_ text: String) {
@@ -1069,20 +1559,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
 
     private func startRecording() {
         guard !isBusy && !isRecording else { return }
-        if !textView.string.isEmpty {
-            let alert = NSAlert()
-            alert.messageText = "Yeni bir kayda başlansın mı?"
-            alert.informativeText = "Kayıt tamamlandığında metin alanındaki mevcut içerik yeni deşifre ile değiştirilecek. Saklamak istiyorsanız önce TXT olarak kaydedin."
-            alert.addButton(withTitle: "Kayda başla")
-            alert.addButton(withTitle: "Vazgeç")
-            guard alert.runModal() == .alertFirstButtonReturn else { return }
-        }
-
         teardownPlayer()
         hasTransientErrorBadge = false
         isTransitioningRecording = true
         latestMicMeter = 0
         latestSysMeter = 0
+        lastMicActiveAt = .distantPast
+        lastSysActiveAt = .distantPast
         refreshUI()
 
         captureManager.start(source: captureSource) { [weak self] result in
@@ -1109,10 +1592,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             case .failure(let error):
                 self.isRecording = false
                 self.scrubber.isRecordingMode = false
-                if let url = self.source, fm.fileExists(atPath: url.path) {
-                    self.loadAudio(url: url)
+                if let selectedID = self.selectedItemID {
+                    self.selectItem(id: selectedID)
+                } else {
+                    self.refreshUI()
                 }
-                self.refreshUI()
                 self.showCaptureError(error)
             }
         }
@@ -1120,8 +1604,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
 
     private func updateRecordingBadge() {
         if captureSource == .meetingBoth {
-            let micMark = latestMicMeter > 0.09 ? "✓" : "·"
-            let sysMark = latestSysMeter > 0.09 ? "✓" : "·"
+            let now = Date()
+            let micMark = now.timeIntervalSince(lastMicActiveAt) < 0.75 ? "✓" : "·"
+            let sysMark = now.timeIntervalSince(lastSysActiveAt) < 0.75 ? "✓" : "·"
             setBadge("● KAYIT • Mik \(micMark)  Sistem \(sysMark)", tone: .danger)
         } else {
             setBadge("● KAYIT", tone: .danger)
@@ -1144,23 +1629,53 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
 
             switch result {
             case .success(let captureResult):
-                self.micTrackURL = captureResult.micTrackURL
-                self.sysTrackURL = captureResult.sysTrackURL
-                self.setSource(captureResult.playbackURL, resetTranscriptTiming: true, clearDualTracks: false)
-
-                if captureResult.source == .meetingBoth && !captureResult.systemAudioDetected {
-                    self.updateFooterHint(
-                        temporaryFeedback: "Sistem sesi algılanamadı; yalnızca mikrofon deşifre ediliyor. Sistem Sesi Kaydı iznini kontrol edin.",
-                        isWarning: true
+                let origin: RecordingOrigin
+                switch captureResult.source {
+                case .microphone: origin = .microphone
+                case .systemAudio: origin = .systemAudio
+                case .meetingBoth: origin = .meetingBoth
+                }
+                let title = LibraryStore.formattedTitle(for: origin)
+                do {
+                    let saved = try self.library.addRecording(
+                        title: title,
+                        origin: origin,
+                        sourceAudioURL: captureResult.playbackURL,
+                        moveAudio: true,
+                        micTrackURL: captureResult.micTrackURL,
+                        sysTrackURL: captureResult.sysTrackURL
                     )
+                    self.items = self.library.allItems()
+                    self.rebuildSidebarCards()
+                    self.selectItem(id: saved.id)
+
+                    if autoTranscribe {
+                        self.startTranscription(skipOverwritePrompt: true)
+                    }
+
+                    if captureResult.source == .meetingBoth && !captureResult.systemAudioDetected {
+                        let alert = NSAlert()
+                        alert.alertStyle = .informational
+                        alert.messageText = "Sistem Sesi Algılanamadı"
+                        alert.informativeText = "Bu kayıtta yalnızca mikrofon sesi yakalandı. Karşı taraf konuşmadıysa bu normaldir; karşı taraf konuştuğu halde sesi gelmediyse Sistem Ayarları > Gizlilik ve Güvenlik > Ekran ve Sistem Sesi Kaydı > \"Yalnızca Sistem Sesi Kaydı\" bölümünden Mic Man iznini açıp uygulamayı yeniden başlatın."
+                        alert.addButton(withTitle: "Sistem Ayarlarını Aç")
+                        alert.addButton(withTitle: "Tamam")
+                        alert.beginSheetModal(for: self.window) { response in
+                            if response == .alertFirstButtonReturn,
+                               let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
+                                NSWorkspace.shared.open(url)
+                            }
+                        }
+                    }
+                } catch {
+                    self.setBadge("Hata", tone: .danger, isError: true)
+                    self.refreshUI()
+                    self.showError("Kayıt kütüphaneye kaydedilemedi: \(error.localizedDescription)")
                 }
 
-                if autoTranscribe {
-                    self.startTranscription(skipOverwritePrompt: true)
-                }
             case .failure(let error):
-                if let url = self.source, fm.fileExists(atPath: url.path) {
-                    self.loadAudio(url: url)
+                if let selectedID = self.selectedItemID {
+                    self.selectItem(id: selectedID)
                 }
                 self.setBadge("Hata", tone: .danger, isError: true)
                 self.refreshUI()
@@ -1194,28 +1709,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
 
     // MARK: - Audio Player & Waveform
 
-    private func setSource(_ url: URL, resetTranscriptTiming: Bool = true, clearDualTracks: Bool = true) {
-        source = url
-        fileNameLabel.stringValue = url.lastPathComponent
-        fileNameLabel.toolTip = url.path
-        hasTransientErrorBadge = false
-
-        if clearDualTracks {
-            micTrackURL = nil
-            sysTrackURL = nil
-        }
-
-        if resetTranscriptTiming && !document.words.isEmpty && document.text != textView.string {
-            document.words = []
-            document.segments = []
-        }
-
-        loadAudio(url: url)
-        persist()
-        refreshUI()
-    }
-
-    private func loadAudio(url: URL) {
+    private func loadAudio(url: URL, itemID: UUID?, cachedDuration: Double) {
         teardownPlayer()
 
         let asset = AVURLAsset(url: url)
@@ -1224,29 +1718,48 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         self.player = avPlayer
         self.isPlaying = false
         self.isAutoScrollPaused = false
-        self.audioDuration = 0
-        self.scrubber.duration = 0
+        self.audioDuration = max(0, cachedDuration)
+        self.scrubber.duration = self.audioDuration
         self.scrubber.currentTime = 0
         self.scrubber.peaks = []
-        self.timeLabel.stringValue = "00:00 / 00:00"
+        self.timeLabel.stringValue = cachedDuration > 0 ? "00:00 / \(formatTime(cachedDuration))" : "00:00 / 00:00"
 
         Task { @MainActor [weak self] in
             let loadedDuration = (try? await asset.load(.duration)) ?? .zero
             let sec = CMTimeGetSeconds(loadedDuration)
-            guard let self, self.player === avPlayer else { return }
+            guard let self else { return }
             if sec.isFinite && sec > 0 {
-                self.audioDuration = sec
-                self.scrubber.duration = sec
-                self.timeLabel.stringValue = "00:00 / \(self.formatTime(sec))"
-                self.refreshUI()
+                if let itemID {
+                    self.library.updateMetadata(for: itemID, duration: sec)
+                    if let idx = self.items.firstIndex(where: { $0.id == itemID }) {
+                        self.items[idx].duration = sec
+                        self.refreshCard(for: itemID)
+                    }
+                }
+                if self.player === avPlayer {
+                    self.audioDuration = sec
+                    self.scrubber.duration = sec
+                    self.timeLabel.stringValue = "00:00 / \(self.formatTime(sec))"
+                    self.refreshUI()
+                }
             }
         }
 
         waveformGeneration += 1
         let gen = waveformGeneration
         WaveformExtractor.extractAsync(from: url, barCount: 180) { [weak self] bars in
-            guard let self, self.waveformGeneration == gen, self.player === avPlayer else { return }
-            self.scrubber.peaks = bars
+            guard let self else { return }
+            if let itemID {
+                let mini = Self.downsampleBars(bars, to: 56)
+                self.library.updateMetadata(for: itemID, miniPeaks: mini)
+                if let idx = self.items.firstIndex(where: { $0.id == itemID }) {
+                    self.items[idx].miniPeaks = mini
+                    self.refreshCard(for: itemID)
+                }
+            }
+            if self.waveformGeneration == gen && self.player === avPlayer {
+                self.scrubber.peaks = bars
+            }
         }
 
         let interval = CMTime(seconds: 0.04, preferredTimescale: 600)
@@ -1274,6 +1787,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             self.timeLabel.stringValue = "\(self.formatTime(self.audioDuration)) / \(self.formatTime(self.audioDuration))"
             self.clearHighlights()
             self.refreshUI()
+        }
+    }
+
+    private static func downsampleBars(_ bars: [Float], to count: Int) -> [Float] {
+        guard !bars.isEmpty, bars.count > count else { return bars }
+        return (0..<count).map { i in
+            let start = (i * bars.count) / count
+            let end = max(start + 1, ((i + 1) * bars.count) / count)
+            var peak: Float = 0
+            for j in start..<end where bars[j] > peak { peak = bars[j] }
+            return peak
         }
     }
 
@@ -1452,7 +1976,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         if isPlaying || current > 0 {
             updateHighlight(at: current, autoScroll: false)
         }
-        persist()
+        persistCurrentDocument()
         refreshUI()
     }
 
@@ -1472,7 +1996,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         panel.allowedContentTypes = [UTType(filenameExtension: "m4a")!, UTType.mp3, UTType.wav]
         panel.beginSheetModal(for: window) { [weak self] response in
             if response == .OK, let url = panel.url {
-                self?.setSource(url, clearDualTracks: true)
+                self?.importAudioFile(url)
             }
         }
     }
@@ -1489,9 +2013,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         guard !isBusy, !isRecording, let source else { return }
         if !skipOverwritePrompt && !textView.string.isEmpty {
             let alert = NSAlert()
-            alert.messageText = "Yeni bir metne başlansın mı?"
-            alert.informativeText = "Metin alanındaki içerik yeni kayıtla değiştirilecek. Saklamak istiyorsanız önce TXT olarak kaydedin."
-            alert.addButton(withTitle: "Yeni metne başla")
+            alert.messageText = "Yeniden deşifre edilsin mi?"
+            alert.informativeText = "Bu kaydın mevcut metni yeniden oluşturulacak ve üzerine yazılacak."
+            alert.addButton(withTitle: "Yeniden Deşifre")
             alert.addButton(withTitle: "Vazgeç")
             guard alert.runModal() == .alertFirstButtonReturn else { return }
         }
@@ -1503,12 +2027,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         document = .empty
         setProgrammaticText("")
         textView.undoManager?.removeAllActions()
-        persist()
+        persistCurrentDocument()
 
         isBusy = true
         startedAt = Date()
         let task = TaskControl()
         control = task
+        let targetItemID = selectedItemID
         let mic = micTrackURL
         let sys = sysTrackURL
 
@@ -1537,10 +2062,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
                             self.progressBar.progress = fraction
                         }
                         if let partialDoc {
-                            self.document = partialDoc
-                            self.setProgrammaticText(partialDoc.text)
-                            self.persist()
-                            self.refreshUI()
+                            if let targetItemID {
+                                self.library.saveDocument(partialDoc, for: targetItemID)
+                                self.items = self.library.allItems()
+                                self.refreshCard(for: targetItemID)
+                            }
+                            if self.selectedItemID == targetItemID {
+                                self.document = partialDoc
+                                self.setProgrammaticText(partialDoc.text)
+                                self.refreshUI()
+                            }
                         }
                     }
                 }
@@ -1555,9 +2086,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
 
                 switch outcome {
                 case .success(let finalDoc):
-                    self.document = finalDoc
-                    self.setProgrammaticText(finalDoc.text)
-                    self.persist()
+                    if let targetItemID {
+                        self.library.saveDocument(finalDoc, for: targetItemID)
+                        self.items = self.library.allItems()
+                        self.refreshCard(for: targetItemID)
+                    }
+                    if self.selectedItemID == targetItemID {
+                        self.document = finalDoc
+                        self.setProgrammaticText(finalDoc.text)
+                    }
                     self.progressBar.progress = 1
                     self.hasTransientErrorBadge = false
                 case .failure(let error):
@@ -1648,7 +2185,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         panel.prompt = "Kaydet"
         panel.allowedContentTypes = [UTType(filenameExtension: "txt")!]
         panel.allowsOtherFileTypes = false
-        panel.nameFieldStringValue = (source?.deletingPathExtension().lastPathComponent ?? "MicMan-metin") + ".txt"
+        let baseName = items.first(where: { $0.id == selectedItemID })?.title ?? "MicMan-metin"
+        panel.nameFieldStringValue = baseName + ".txt"
 
         panel.beginSheetModal(for: window) { [weak self] response in
             guard let self, response == .OK, let url = panel.url else { return }
@@ -1669,7 +2207,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         }
     }
 
-    // MARK: - Helpers & App Lifecycle
+    // MARK: - Helpers & Termination
+
+    private func formatCardDate(_ date: Date) -> String {
+        let df = DateFormatter()
+        df.locale = Locale(identifier: "tr_TR")
+        df.dateFormat = "d MMM"
+        return df.string(from: date)
+    }
 
     private func formatTime(_ seconds: Double) -> String {
         guard seconds.isFinite && seconds >= 0 else { return "00:00" }
@@ -1709,13 +2254,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             control?.cancel()
             return .terminateLater
         }
-        persist()
+        persistCurrentDocument()
         return .terminateNow
     }
 
     func application(_ sender: NSApplication, openFile filename: String) -> Bool {
         if isBusy || isRecording { return false }
-        setSource(URL(fileURLWithPath: filename), clearDualTracks: true)
+        importAudioFile(URL(fileURLWithPath: filename))
         return true
     }
 }

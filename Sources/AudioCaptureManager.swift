@@ -71,7 +71,7 @@ final class CoreAudioSystemTap {
     private var tapFormat: AVAudioFormat?
     private var tapASBD = AudioStreamBasicDescription()
 
-    private let ioQueue = DispatchQueue(label: "local.aemir.TurkceDesifre.coreAudioTap")
+    private let ioQueue = DispatchQueue(label: "local.aemir.MicMan.coreAudioTap")
     private let levelLock = NSLock()
     private var _latestLevel: Float = 0.06
     private var _peakLevel: Float = 0.0
@@ -146,7 +146,7 @@ final class CoreAudioSystemTap {
     private static func createTapAndAggregate() throws -> (AudioObjectID, AudioObjectID, AudioStreamBasicDescription) {
         let excluded = currentProcessObjectIDsToExclude()
         let desc = CATapDescription(stereoGlobalTapButExcludeProcesses: excluded)
-        desc.name = "TurkceDesifreSystemTap"
+        desc.name = "MicManSystemTap"
         desc.isPrivate = true
         desc.muteBehavior = .unmuted
 
@@ -178,9 +178,9 @@ final class CoreAudioSystemTap {
             kAudioSubTapDriftCompensationKey: true
         ]
 
-        let aggUID1 = "local.aemir.TurkceDesifre.tapagg.\(UUID().uuidString)"
+        let aggUID1 = "local.aemir.MicMan.tapagg.\(UUID().uuidString)"
         let dictTapOnly: [String: Any] = [
-            kAudioAggregateDeviceNameKey: "TurkceDesifreSystemTapDevice",
+            kAudioAggregateDeviceNameKey: "MicManSystemTapDevice",
             kAudioAggregateDeviceUIDKey: aggUID1,
             kAudioAggregateDeviceIsPrivateKey: true,
             kAudioAggregateDeviceIsStackedKey: false,
@@ -193,9 +193,9 @@ final class CoreAudioSystemTap {
 
         if aggStatus != noErr || aggID == kAudioObjectUnknown {
             if let outUID = defaultSystemOutputDeviceUID() {
-                let aggUID2 = "local.aemir.TurkceDesifre.tapagg2.\(UUID().uuidString)"
+                let aggUID2 = "local.aemir.MicMan.tapagg2.\(UUID().uuidString)"
                 let dictWithOut: [String: Any] = [
-                    kAudioAggregateDeviceNameKey: "TurkceDesifreSystemTapDevice",
+                    kAudioAggregateDeviceNameKey: "MicManSystemTapDevice",
                     kAudioAggregateDeviceUIDKey: aggUID2,
                     kAudioAggregateDeviceMainSubDeviceKey: outUID,
                     kAudioAggregateDeviceSubDeviceListKey: [[kAudioSubDeviceUIDKey: outUID]],
@@ -205,6 +205,20 @@ final class CoreAudioSystemTap {
                     kAudioAggregateDeviceTapListKey: [tapEntry]
                 ]
                 aggStatus = AudioHardwareCreateAggregateDevice(dictWithOut as CFDictionary, &aggID)
+                if aggStatus == noErr, aggID != kAudioObjectUnknown {
+                    var actualRate: Float64 = 0
+                    var rateSize = UInt32(MemoryLayout<Float64>.size)
+                    var rateAddr = AudioObjectPropertyAddress(
+                        mSelector: kAudioDevicePropertyNominalSampleRate,
+                        mScope: kAudioObjectPropertyScopeGlobal,
+                        mElement: kAudioObjectPropertyElementMain
+                    )
+                    if AudioObjectGetPropertyData(aggID, &rateAddr, 0, nil, &rateSize, &actualRate) == noErr,
+                       actualRate > 0,
+                       abs(actualRate - asbd.mSampleRate) > 1.0 {
+                        asbd.mSampleRate = actualRate
+                    }
+                }
             }
         }
 
@@ -291,7 +305,7 @@ final class CoreAudioSystemTap {
             try? file.write(from: pcm)
 
             let rms = Self.measureBufferRMS(first, format: fmt)
-            let meter = min(1.0, max(0.06, pow(rms * 3.4, 0.72)))
+            let meter = min(1.0, max(0.06, pow(rms * 5.0, 0.65)))
             self.levelLock.lock()
             self._writtenFrames += Int64(frameCount)
             self._latestLevel = meter
@@ -397,7 +411,7 @@ final class AudioCaptureManager: NSObject, SCStreamOutput, SCStreamDelegate {
     private var scStream: SCStream?
     private var assetWriter: AVAssetWriter?
     private var audioInput: AVAssetWriterInput?
-    private let writerQueue = DispatchQueue(label: "local.aemir.TurkceDesifre.audioWriter")
+    private let writerQueue = DispatchQueue(label: "local.aemir.MicMan.audioWriter")
     private var writerStarted = false
     private var isStoppingWriter = false
     private var appendedBufferCount = 0
@@ -410,7 +424,7 @@ final class AudioCaptureManager: NSObject, SCStreamOutput, SCStreamDelegate {
 
     private let recordingsDir: URL = {
         fm.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("TurkceDesifre/Kayitlar", isDirectory: true)
+            .appendingPathComponent("MicMan/Kayitlar", isDirectory: true)
     }()
 
     func start(source: CaptureSource, completion: @escaping (Result<Void, Error>) -> Void) {
@@ -809,7 +823,7 @@ final class AudioCaptureManager: NSObject, SCStreamOutput, SCStreamDelegate {
             let hasSys = systemWritten && (sysM4AURL.map { fm.fileExists(atPath: $0.path) } ?? false)
 
             if hasMic && hasSys, let micURL, let sysM4AURL {
-                mixAudioTracks(micURL: micURL, sysURL: sysM4AURL, outputURL: finalURL) { result in
+                Self.mixAudioTracks(micURL: micURL, sysURL: sysM4AURL, outputURL: finalURL) { result in
                     switch result {
                     case .success(let mixedURL):
                         completion(.success(CaptureResult(
@@ -874,7 +888,7 @@ final class AudioCaptureManager: NSObject, SCStreamOutput, SCStreamDelegate {
         }
     }
 
-    private func mixAudioTracks(micURL: URL, sysURL: URL, outputURL: URL, completion: @escaping (Result<URL, Error>) -> Void) {
+    static func mixAudioTracks(micURL: URL, sysURL: URL, outputURL: URL, completion: @escaping (Result<URL, Error>) -> Void) {
         try? fm.removeItem(at: outputURL)
         let composition = AVMutableComposition()
         let micAsset = AVURLAsset(url: micURL)

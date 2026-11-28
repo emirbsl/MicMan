@@ -1,4 +1,5 @@
 import Cocoa
+import AVFoundation
 
 let args = CommandLine.arguments
 
@@ -51,6 +52,145 @@ if args.count == 2 && args[1] == "--scroll-test" {
     }
     print("SCROLL TEST PASSED")
     exit(0)
+}
+
+if args.count == 2 && args[1] == "--layout-test" {
+    _ = NSApplication.shared
+    let d = AppDelegate()
+    guard d.verifyResponsiveLayout() else { exit(1) }
+    print("LAYOUT TEST PASSED")
+    exit(0)
+}
+
+if args.count == 2 && args[1] == "--library-test" {
+    let tmpDir = fm.temporaryDirectory.appendingPathComponent("MicManLibTest-" + UUID().uuidString, isDirectory: true)
+    defer { try? fm.removeItem(at: tmpDir) }
+    do {
+        let store = LibraryStore(rootDir: tmpDir)
+        let dummyAudio = tmpDir.appendingPathComponent("sample.m4a")
+        try fm.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        try Data("test-audio".utf8).write(to: dummyAudio)
+        let doc = TranscriptDocument(text: "Merhaba Mic Man testi", segments: [], words: [])
+        let item = try store.addRecording(
+            title: "Test Kaydı",
+            origin: .microphone,
+            sourceAudioURL: dummyAudio,
+            moveAudio: false,
+            duration: 12.5,
+            miniPeaks: [0.2, 0.8, 0.4],
+            document: doc
+        )
+        store.renameItem(item.id, to: "Güncellenen Kayıt")
+        let reloaded = LibraryStore(rootDir: tmpDir).loadItems()
+        guard reloaded.count == 1, reloaded[0].title == "Güncellenen Kayıt", reloaded[0].wordCount == 4 else {
+            fputs("Library test failed: unexpected reloaded item\n", stderr)
+            exit(1)
+        }
+        let loadedDoc = store.loadDocument(for: reloaded[0])
+        guard loadedDoc.text == "Merhaba Mic Man testi" else {
+            fputs("Library test failed: document mismatch\n", stderr)
+            exit(1)
+        }
+        store.deleteItem(item.id)
+        guard store.allItems().isEmpty else {
+            fputs("Library test failed: item not deleted\n", stderr)
+            exit(1)
+        }
+        print("LIBRARY TEST PASSED")
+        exit(0)
+    } catch {
+        fputs("Library test error: \(error.localizedDescription)\n", stderr)
+        exit(1)
+    }
+}
+
+if args.count == 3 && args[1] == "--meeting-test" {
+    let sampleURL = URL(fileURLWithPath: args[2])
+    let tmpDir = fm.temporaryDirectory.appendingPathComponent("MicManMeetingTest-" + UUID().uuidString, isDirectory: true)
+    defer { try? fm.removeItem(at: tmpDir) }
+    do {
+        try fm.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        let asset = AVURLAsset(url: sampleURL)
+        guard let track = asset.tracks(withMediaType: .audio).first else {
+            fputs("Meeting test failed: sample audio has no audio track\n", stderr)
+            exit(1)
+        }
+        let totalSec = CMTimeGetSeconds(asset.duration)
+        guard totalSec.isFinite && totalSec >= 10.5 else {
+            fputs("Meeting test failed: sample audio too short (\(totalSec)s)\n", stderr)
+            exit(1)
+        }
+
+        func exportSlice(comp: AVMutableComposition, to outURL: URL) throws {
+            guard let exp = AVAssetExportSession(asset: comp, presetName: AVAssetExportPresetAppleM4A) else {
+                throw LocalError("Export session creation failed")
+            }
+            exp.outputURL = outURL
+            exp.outputFileType = .m4a
+            let sem = DispatchSemaphore(value: 0)
+            exp.exportAsynchronously { sem.signal() }
+            sem.wait()
+            if exp.status != .completed {
+                throw exp.error ?? LocalError("Export failed")
+            }
+        }
+
+        // ben.m4a: 0..5.0s
+        let benURL = tmpDir.appendingPathComponent("ben.m4a")
+        let benComp = AVMutableComposition()
+        let benTrack = benComp.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid)!
+        try benTrack.insertTimeRange(
+            CMTimeRange(start: .zero, duration: CMTime(seconds: 5.0, preferredTimescale: 600)),
+            of: track,
+            at: .zero
+        )
+        try exportSlice(comp: benComp, to: benURL)
+
+        // karsi.m4a: 5.5s silence + 5.0..11.0s audio (simulates other party speaking after user)
+        let karsiURL = tmpDir.appendingPathComponent("karsi.m4a")
+        let karsiComp = AVMutableComposition()
+        let karsiTrack = karsiComp.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid)!
+        karsiTrack.insertEmptyTimeRange(CMTimeRange(start: .zero, duration: CMTime(seconds: 5.5, preferredTimescale: 600)))
+        try karsiTrack.insertTimeRange(
+            CMTimeRange(start: CMTime(seconds: 5.0, preferredTimescale: 600), duration: CMTime(seconds: 6.0, preferredTimescale: 600)),
+            of: track,
+            at: CMTime(seconds: 5.5, preferredTimescale: 600)
+        )
+        try exportSlice(comp: karsiComp, to: karsiURL)
+
+        let mixedURL = tmpDir.appendingPathComponent("mixed.m4a")
+        var mixResult: Result<URL, Error>?
+        AudioCaptureManager.mixAudioTracks(micURL: benURL, sysURL: karsiURL, outputURL: mixedURL) { res in
+            mixResult = res
+        }
+        while mixResult == nil {
+            RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.05))
+        }
+        let finalMixed = try mixResult!.get()
+        let mixedDuration = CMTimeGetSeconds(AVURLAsset(url: finalMixed).duration)
+        print("Mixed track duration: \(String(format: "%.2f", mixedDuration))s")
+        guard fm.fileExists(atPath: finalMixed.path), mixedDuration >= 10.0 else {
+            fputs("Meeting test failed: invalid mixed track\n", stderr)
+            exit(1)
+        }
+
+        let doc = try transcribeDualTrack(micURL: benURL, sysURL: karsiURL, fallbackURL: finalMixed, control: TaskControl()) { msg, _, _ in
+            print(msg)
+        }
+        let hasBen = doc.segments.contains { $0.speaker == "Ben" }
+        let hasKarsi = doc.segments.contains { $0.speaker == "Karşı Taraf" }
+        print("Speakers detected -> Ben: \(hasBen), Karşı Taraf: \(hasKarsi), segments: \(doc.segments.count)")
+        print(doc.text)
+        guard hasBen && hasKarsi else {
+            fputs("Meeting test failed: expected both Ben and Karşı Taraf speakers\n", stderr)
+            exit(1)
+        }
+        print("MEETING TEST PASSED")
+        exit(0)
+    } catch {
+        fputs("Meeting test error: \(error.localizedDescription)\n", stderr)
+        exit(1)
+    }
 }
 
 if args.count == 4 && args[1] == "--transcribe-test" {

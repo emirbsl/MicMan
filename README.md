@@ -1,16 +1,13 @@
-# Mic Man (v1.4.0)
+# Mic Man (v1.5.0)
 
-Apple Silicon Mac’ler için tamamen yerel, çevrimdışı çalışan macOS ses deşifre, toplantı kaydı ve canlı ses-metin takip uygulaması.
+Apple Silicon Mac’ler için tamamen yerel, çevrimdışı çalışan macOS ses deşifre, toplantı kaydı, yerleşik kayıt kütüphanesi ve canlı ses-metin takip uygulaması.
 
 ## Özellikler
 
+- **Yerleşik Kayıt Kütüphanesi & Sağ Panel:** Uygulama aldığınız her canlı kaydı ve içeri aktardığınız her ses dosyasını metniyle birlikte `~/Library/Application Support/MicMan/Kutuphane/` içinde otomatik saklar. Sağdaki panelde her kayıt kartı üstte başlığını, altında gerçek ses dalga formunu, sağ altta süresini gösterir; tek tıkla ses ve metin anında açılır.
 - **Tamamen Çevrimdışı ve Yerel:** İnternet bağlantısı, API anahtarı veya hesap gerektirmez. `whisper.cpp` statik olarak `WHISPER_CURL=OFF` ile derlenir; kayıtlar Mac’inizden dışarı çıkmaz.
 - **FaceTime & Toplantı Kaydı (CoreAudio Process Tap):** macOS 14.2+ üzerinde **CoreAudio Process Tap** ile FaceTime dahil tüm sistem sesini yakalar. **Toplantı (Mikrofon + Sistem)** modunda sizin sesiniz (`Ben`) ve karşı tarafın sesi (`Karşı Taraf`) ayrı kanallardan kaydedilip zaman sırasıyla konuşmacı etiketleriyle ayrılır.
-- **Akıllı Halüsinasyon Koruması:** Uzun sessizliklerde tekrar döngülerini engelleyen parametreler, sessiz bölüm atlama, yankı eleme ve tekrar filtresi içerir.
-- **Tıkla & Dinle, Akıllı Takip ve Arama (`⌘F`):**
-  - Metindeki herhangi bir kelimeye veya `[dk:sn]` başlığına tıkladığınızda ses doğrudan o ana atlar ve oynatmaya başlar.
-  - Oynatma sırasında metni elle aşağı/yukarı kaydırdığınızda otomatik takip duraklatılır; geri dönmek için üstteki **Takibe dön** butonunu kullanabilirsiniz.
-  - **Düzenle** / **Bitti** düğmesiyle metni serbestçe düzenleyebilir, `⌘F` ile uzun kayıtlarda arama yapabilirsiniz.
+- **Tıkla & Dinle, Akıllı Takip ve Arama (`⌘F`):** Kelimeye veya `[dk:sn]` başlığına tıklayınca ses doğrudan o ana atlar ve oynatılır. Elle kaydırınca otomatik takip durur (**Takibe dön** ile geri dönersiniz).
 - **Gerçek Ses Dalga Formu (Waveform):** `AVAssetReader` ile çıkarılan ses genliği çubukları çalınan kısmı turuncu, kalan kısmı koyu lacivert gösterir.
 
 ## Kısayollar

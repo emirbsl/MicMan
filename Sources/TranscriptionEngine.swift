@@ -559,7 +559,7 @@ private func runWhisperPipeline(
         throw LocalError("Yerel model veya ses motoru eksik. Uygulama paketini yeniden kurun.")
     }
 
-    let temp = fm.temporaryDirectory.appendingPathComponent("TurkceDesifre-" + UUID().uuidString, isDirectory: true)
+    let temp = fm.temporaryDirectory.appendingPathComponent("MicMan-" + UUID().uuidString, isDirectory: true)
     try fm.createDirectory(at: temp, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
     defer { try? fm.removeItem(at: temp) }
 
