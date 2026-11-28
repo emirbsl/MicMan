@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>tr</string>
+	<key>CFBundleDisplayName</key>
+	<string>Mic Man</string>
+	<key>CFBundleExecutable</key>
+	<string>MicMan</string>
+	<key>CFBundleIconFile</key>
+	<string>AppIcon</string>
+	<key>CFBundleIdentifier</key>
+	<string>local.aemir.MicMan</string>
+	<key>CFBundleLocalizations</key>
+	<array>
+		<string>tr</string>
+	</array>
+	<key>CFBundleName</key>
+	<string>Mic Man</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>1.4.0</string>
+	<key>CFBundleVersion</key>
+	<string>5</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>13.0</string>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+	<key>NSHumanReadableCopyright</key>
+	<string>MIT Lisansı — Yerel kişisel kullanım</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Mic Man, mikrofonunuzdan canlı ses kaydı alıp cihazınızda metne dönüştürmek için mikrofon erişimine ihtiyaç duyar.</string>
+	<key>NSAudioCaptureUsageDescription</key>
+	<string>Mic Man, FaceTime ve diğer uygulamalardan gelen sistem seslerini yerel olarak kaydedip deşifre edebilmek için Sistem Sesi Kaydı iznine ihtiyaç duyar.</string>
+	<key>NSScreenCaptureUsageDescription</key>
+	<string>Mic Man, toplantı ve sistem seslerini doğrudan kaydedip cihazınızda deşifre edebilmek için Sistem Sesi Kaydı iznine ihtiyaç duyar.</string>
+</dict>
+</plist>
