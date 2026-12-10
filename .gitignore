@@ -3,3 +3,9 @@ Build/
 *.app/
 Model/*.bin
 *.log
+.env
+.env.local
+.vscode/
+.idea/
+DerivedData/
+
